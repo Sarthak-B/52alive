@@ -175,7 +175,7 @@ export function buildPayload(input, env, now = new Date(), CATALOG = {}) {
     order_id: orderId,
     order_date: istStamp(now),
     pickup_location: env.SHIPROCKET_PICKUP || "Primary",
-    comment: note ? "Customer note: " + note : "52 Alive website order",
+    comment: (cod ? "" : "UPI order — CHECK THE PAYMENT ARRIVED BEFORE SHIPPING. ") + (note ? "Customer note: " + note : "52 Alive website order"),
     billing_customer_name: first,
     billing_last_name: rest.join(" "),
     billing_address: address,
@@ -222,6 +222,7 @@ export async function handleOrder(request, env, ctx) {
     if (host !== new URL(request.url).host) return json({ ok: false, error: "Forbidden" }, 403);
   }
 
+  if (tooManyOrders(request.headers.get("CF-Connecting-IP"))) return json({ ok: false, error: "Too many orders from this connection — please wait a few minutes or message us on WhatsApp." }, 429);
   const raw = await request.text();
   if (raw.length > 20000) return json({ ok: false, error: "Too large" }, 413);
   let input;
@@ -313,6 +314,14 @@ export function phoneMatch(stored, typed) {
   return tail.length >= 4 && t.endsWith(tail.slice(-10));
 }
 const lookups = new Map();                          /* per-visitor lookup counter (per isolate) */
+const orderHits = new Map();
+/** At most 6 orders per connection in 30 minutes (per Cloudflare instance): stops someone flooding Shiprocket with fake orders. */
+export function tooManyOrders(ip) {
+  const now = Date.now(), k = ip || "?", e = orderHits.get(k);
+  if (!e || now - e.t > 30 * 60000) { orderHits.set(k, { t: now, n: 1 }); if (orderHits.size > 5000) orderHits.clear(); return false; }
+  e.n++; return e.n > 6;
+}
+export function _resetOrderHits() { orderHits.clear(); }
 function tooMany(ip) {
   const now = Date.now(), k = ip || "?", e = lookups.get(k);
   if (!e || now - e.t > 10 * 60000) { lookups.set(k, { t: now, n: 1 }); if (lookups.size > 5000) lookups.clear(); return false; }
@@ -554,7 +563,7 @@ export async function handleCourierUpdate(request, env, ctx) {
  *   {action:"label", id}                    → label + invoice links again
  *   {action:"cancel", id}                   → cancel an order that hasn't shipped
  */
-const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, x-store-key", "Access-Control-Max-Age": "86400" };
+const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, x-store-key, x-m4y-portal, x-m4y-pin, x-m4y-owner", "Access-Control-Max-Age": "86400" };
 const cjson = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...CORS } });
 const arr = v => Array.isArray(v) ? v : v && typeof v === "object" ? [v] : [];
 
@@ -671,13 +680,36 @@ export function dashboardOrigin(request, env) {
   const allowed = ["make4yu.com", "www.make4yu.com", "make4yu.pages.dev"].concat(String(env.DASHBOARD_ORIGINS || "").split(",").map(x => x.trim()).filter(Boolean));
   return host === new URL(request.url).host || allowed.includes(host);
 }
+const M4Y_API = "https://make4yu.com/api/v2", M4Y_TRACK_ID = "7LvyjnQvzQ";
+const verified = new Map();
+async function sha(s) { const b = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)); return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, "0")).join(""); }
+/** True when the request carries this store's make4yu dashboard login (portal link + PIN, or the owner key). Cached 10 minutes. */
+export async function dashboardLoginOk(request, env, fetcher = fetch) {
+  const portalKey = String(request.headers.get("x-m4y-portal") || "").slice(0, 60), pin = String(request.headers.get("x-m4y-pin") || "").slice(0, 20), owner = String(request.headers.get("x-m4y-owner") || "").slice(0, 80);
+  if (!/^[\w-]{3,40}$/.test(portalKey) || (!pin && !owner)) return false;
+  const k = await sha(portalKey.toLowerCase() + "|" + pin + "|" + owner), hit = verified.get(k);
+  if (hit && hit > Date.now()) return true;
+  try {
+    const r = await fetcher(env.M4Y_API || M4Y_API, { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(Object.assign({ action: "whoami", portalKey }, owner ? { key: owner } : { pin })) });
+    const d = await r.json().catch(() => ({}));
+    if (!d.ok || String(d.trackId || "") !== String(env.M4Y_TRACK_ID || M4Y_TRACK_ID)) return false;
+  } catch (e) { console.error("[store] login check", e.message); return false; }
+  if (verified.size > 500) verified.clear();
+  verified.set(k, Date.now() + 10 * 60000);
+  return true;
+}
+export function _resetVerified() { verified.clear(); }
 export async function handleStore(request, env, ctx) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
   if (request.method !== "POST") return cjson({ ok: false, error: "Method not allowed" }, 405);
   /* No key to paste: the make4yu dashboard (behind the client's PIN) and this site itself are let in by origin.
      A key still works for anything else (STORE_KEY, or SHIPROCKET_WEBHOOK_TOKEN). */
   const key = env.STORE_KEY || env.SHIPROCKET_WEBHOOK_TOKEN;
-  if (!dashboardOrigin(request, env) && !(key && sameToken(request.headers.get("x-store-key"), key))) return cjson({ ok: false, error: "Not allowed", badKey: true }, 401);
+  const keyOk = !!(key && sameToken(request.headers.get("x-store-key"), key));
+  /* The Origin header can be faked outside a browser, so it is never enough on its own: the dashboard also has to
+     prove the client's portal link + PIN (or the make4yu owner key), checked by make4yu, and they must belong to this store. */
+  if (!keyOk && !(dashboardOrigin(request, env) && await dashboardLoginOk(request, env))) return cjson({ ok: false, error: "Not allowed", badKey: true }, 401);
   if (!env.SHIPROCKET_EMAIL || !env.SHIPROCKET_PASSWORD) return cjson({ ok: false, error: "Shiprocket isn't connected" }, 503);
   let b; try { b = JSON.parse(await request.text() || "{}"); } catch { return cjson({ ok: false, error: "Invalid JSON" }, 400); }
   try {

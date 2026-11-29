@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test, beforeEach} from 'node:test';
-import worker, {storeOrder, _resetTokenCache, _resetLoginFail, _resetPickupCache} from '../src/worker.js';
+import worker, {storeOrder, _resetTokenCache, _resetLoginFail, _resetPickupCache, _resetVerified} from '../src/worker.js';
 
 const ID = '52A-8fe6eaa1-c77d-4c24-8c6a-fef3a71899ac';
 const env = {SHIPROCKET_EMAIL: 'a', SHIPROCKET_PASSWORD: 'b', SHIPROCKET_WEBHOOK_TOKEN: 'k'.repeat(20), ASSETS: {fetch: () => new Response('')}};
@@ -28,17 +28,29 @@ function mock(o = {}) {
 const ask = (body, key = env.SHIPROCKET_WEBHOOK_TOKEN, method = 'POST') => worker.fetch(new Request('https://52.example/api/store', {method, headers: {'x-store-key': key, Origin: 'https://make4yu.com'}, body: method === 'POST' ? JSON.stringify(body) : undefined}), env);
 beforeEach(() => { _resetTokenCache(); _resetLoginFail(); _resetPickupCache(); });
 
-test('the make4yu dashboard needs no key; others do; preflight is open', async () => {
+test('the dashboard needs a real login (link + PIN checked by make4yu); a faked Origin alone is refused; preflight is open', async () => {
   mock();
-  const plain = (origin, key) => worker.fetch(new Request('https://52.example/api/store', {method: 'POST', headers: {...(origin ? {Origin: origin} : {}), ...(key ? {'x-store-key': key} : {})}, body: '{"action":"list"}'}), env);
-  assert.equal((await plain('https://make4yu.com')).status, 200);
-  assert.equal((await plain('https://52.example')).status, 200);
+  const shiprocket = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    if (String(url).includes('make4yu.com/api/v2')) { const b = JSON.parse(init.body); return Response.json(b.action === 'whoami' && b.pin === '123456' ? {ok: true, trackId: b.portalKey === '52alive' ? '7LvyjnQvzQ' : 'other'} : {ok: false, error: 'Wrong PIN'}); }
+    return shiprocket(url, init);
+  };
+  _resetVerified();
+  const plain = (origin, key, login) => worker.fetch(new Request('https://52.example/api/store', {method: 'POST', headers: {...(origin ? {Origin: origin} : {}), ...(key ? {'x-store-key': key} : {}), ...(login || {})}, body: '{"action":"list"}'}), env);
   calls = [];
-  assert.equal((await plain('https://evil.example')).status, 401);
+  assert.equal((await plain('https://make4yu.com')).status, 401);                                            // faked Origin, no login
+  assert.equal((await plain('https://52.example')).status, 401);
+  assert.equal((await plain('https://make4yu.com', '', {'x-m4y-portal': '52alive', 'x-m4y-pin': '000000'})).status, 401);   // wrong PIN
+  assert.equal((await plain('https://make4yu.com', '', {'x-m4y-portal': 'someone', 'x-m4y-pin': '123456'})).status, 401);  // another client's login
+  assert.ok(!calls.some(c => String(c.url).includes('shiprocket')), 'no Shiprocket call before a login passes');
+  assert.equal((await plain('https://make4yu.com', '', {'x-m4y-portal': '52alive', 'x-m4y-pin': '123456'})).status, 200);
+  assert.equal((await plain('https://evil.example', '', {'x-m4y-portal': '52alive', 'x-m4y-pin': '123456'})).status, 401);  // login only from make4yu
   assert.equal((await plain(null)).status, 401);
   assert.equal((await plain(null, env.SHIPROCKET_WEBHOOK_TOKEN)).status, 200);
+  globalThis.fetch = shiprocket;
   calls = [];
   const p = await ask(null, '', 'OPTIONS'); assert.equal(p.status, 204); assert.equal(p.headers.get('access-control-allow-origin'), '*');
+  assert.match(p.headers.get('access-control-allow-headers'), /x-m4y-pin/);
 });
 
 test('lists orders with a stage', async () => {
